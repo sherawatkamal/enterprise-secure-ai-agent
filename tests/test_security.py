@@ -194,7 +194,7 @@ def test_tool_server_enforces_the_matrix(settings, identity, name, arguments):
     ids=["no-token", "user-token", "expired", "other-tool", "no-act-claim", "wrong-key"],
 )
 def test_tool_server_rejects_invalid_delegation(settings, make_token):
-    with pytest.raises(ToolError, match="rejected the call|another tool"):
+    with pytest.raises(ToolError, match=r"rejected the call|another tool"):
         call_tool(
             settings.mcp_url, make_token(settings), "get_financial_report", {"quarter": "2026-Q3"}
         )
