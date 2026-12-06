@@ -1,0 +1,52 @@
+# Local stack. Secrets come from .env (see .env.example); nothing secret is written here.
+services:
+  db:
+    image: postgres:17.6-alpine
+    environment:
+      POSTGRES_PASSWORD: ${CORVANE_DB_ADMIN_PASSWORD:?set it in .env}
+      POSTGRES_DB: corvane
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [corvane-db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+
+  setup: # creates the schema, the login roles and the demo accounts once
+    build: .
+    command: ["corvane", "setup"]
+    env_file: .env
+    environment:
+      CORVANE_ADMIN_DATABASE_URL: postgresql://postgres:${CORVANE_DB_ADMIN_PASSWORD}@db:5432/corvane
+    depends_on: {db: {condition: service_healthy}}
+
+  mcp:
+    build: .
+    command: ["corvane", "mcp", "--host", "0.0.0.0"]
+    env_file: .env
+    environment:
+      CORVANE_MCP_DATABASE_URL: postgresql://corvane_mcp:${CORVANE_MCP_DB_PASSWORD}@db:5432/corvane
+      CORVANE_MCP_URL: http://mcp:8001/mcp
+    depends_on: {setup: {condition: service_completed_successfully}}
+
+  api:
+    build: .
+    command: ["corvane", "api", "--host", "0.0.0.0"]
+    env_file: .env
+    environment:
+      CORVANE_API_DATABASE_URL: postgresql://corvane_api:${CORVANE_API_DB_PASSWORD}@db:5432/corvane
+      CORVANE_MCP_URL: http://mcp:8001/mcp
+      CORVANE_LLM_BASE_URL: ${CORVANE_LLM_BASE_URL_FROM_DOCKER:-http://host.docker.internal:8080/v1}
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on: [mcp]
+
+  ui:
+    build: .
+    command: ["streamlit", "run", "app/streamlit_app.py", "--server.address", "0.0.0.0"]
+    environment:
+      CORVANE_API_URL: http://api:8000
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on: [api]
+
+volumes:
+  corvane-db:
