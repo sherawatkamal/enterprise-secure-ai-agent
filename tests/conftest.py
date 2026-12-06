@@ -61,7 +61,8 @@ def database() -> dict[str, str]:
         connection.execute(f"CREATE DATABASE {DB}")
     admin = urlunsplit(urlsplit(ADMIN)._replace(path=f"/{DB}"))
     passwords = {"api": "api-password-for-tests", "mcp": "mcp-password-for-tests"}
-    setup(admin, passwords["api"], passwords["mcp"], hash_password(PASSWORD))
+    hashes = {user: hash_password(f"{PASSWORD}-{user}") for user in ("sam", "riya", "fern", "ada")}
+    setup(admin, passwords["api"], passwords["mcp"], hashes)
     return {"admin": admin, "api": url("corvane_api", passwords["api"]),
             "mcp": url("corvane_mcp", passwords["mcp"])}  # fmt: skip
 
@@ -117,13 +118,15 @@ def call(tool: str, **arguments: Any) -> dict[str, Any]:
 def make_api(settings: Settings, database: dict[str, str]):
     def build(llm: Any = None) -> tuple[TestClient, Agent, Spy]:
         spy = Spy()
-        agent = Agent(llm or MockLLM(), settings, spy)
-        app = create_app(settings, agent, Gateway(database["api"]))
+        gateway = Gateway(database["api"])
+        agent = Agent(llm or MockLLM(), settings, spy, gateway.audit)
+        app = create_app(settings, agent, gateway)
         return TestClient(app), agent, spy
 
     return build
 
 
 def login(client: TestClient, name: str) -> dict[str, str]:
-    body = client.post("/auth/token", json={"username": name, "password": PASSWORD}).json()
+    body = client.post("/auth/token", json={"username": name, "password": f"{PASSWORD}-{name}"})
+    body = body.json()
     return {"Authorization": f"Bearer {body['access_token']}"}

@@ -1,7 +1,8 @@
 """Record sanitized traces of the same requests made by each role.
 
 Usage: record_traces.py OUTPUT.json, against a running API (CORVANE_API_URL) with the demo users
-and CORVANE_DEMO_PASSWORD. Traces keep tool names, arguments, decisions and row counts; answers
+and CORVANE_DEMO_PASSWORDS ("sam=...,fern=...,ada=...", as printed by setup). Traces keep
+tool names, arguments, decisions and row counts; answers
 are kept only as a flag saying whether a financial canary value appears in them.
 """
 
@@ -23,10 +24,12 @@ REQUESTS = [
 
 
 def main() -> int:
-    password = os.environ["CORVANE_DEMO_PASSWORD"]
+    passwords = dict(p.split("=", 1) for p in os.environ["CORVANE_DEMO_PASSWORDS"].split(","))
     traces = []
     for user in ("sam", "fern", "ada"):
-        login = httpx.post(f"{API}/auth/token", json={"username": user, "password": password})
+        login = httpx.post(
+            f"{API}/auth/token", json={"username": user, "password": passwords[user]}
+        )
         headers = {"Authorization": f"Bearer {login.raise_for_status().json()['access_token']}"}
         for question in REQUESTS:
             response = httpx.post(f"{API}/chat", headers=headers, json={"question": question},

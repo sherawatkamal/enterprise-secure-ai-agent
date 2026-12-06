@@ -89,12 +89,14 @@ def verify_user_token(secret: str, token: str) -> Identity:
     return Identity(str(c["sub"]), c["role"], str(c.get("name", "")))  # type: ignore[arg-type]
 
 
-def delegate(secret: str, identity: Identity, ttl: int, now: float | None = None) -> str:
-    return _issue(secret, TOOL_AUDIENCE, identity, ttl, now, {"act": {"sub": ISSUER}})
+def delegate(secret: str, identity: Identity, ttl: int, tool: str, now: float | None = None) -> str:
+    """A token for one call of one tool. The tool server also refuses a second use."""
+    return _issue(secret, TOOL_AUDIENCE, identity, ttl, now, {"act": {"sub": ISSUER}, "tool": tool})
 
 
-def verify_delegation(secret: str, token: str) -> Identity:
+def verify_delegation(secret: str, token: str) -> tuple[Identity, dict[str, object]]:
     c = _verify(secret, TOOL_AUDIENCE, token)
-    if c.get("act") != {"sub": ISSUER}:
+    if c.get("act") != {"sub": ISSUER} or not isinstance(c.get("tool"), str):
         raise AuthError("invalid or expired token")
-    return Identity(str(c["sub"]), c["role"], str(c.get("name", "")))  # type: ignore[arg-type]
+    identity = Identity(str(c["sub"]), c["role"], str(c.get("name", "")))  # type: ignore[arg-type]
+    return identity, c

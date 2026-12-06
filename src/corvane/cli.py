@@ -7,6 +7,9 @@ import sys
 
 from corvane.config import Settings
 
+# Fictional demo accounts from db/seed.sql.
+DEMO_USERS = {"sam": "support", "riya": "support", "fern": "finance", "ada": "admin"}
+
 
 def mcp_app(settings: Settings, url: str) -> object:
     """DNS rebinding protection stays on; only the configured address and loopback are valid."""
@@ -39,20 +42,26 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings()
 
     if args.command == "setup":
+        import secrets
+
         from corvane.database import setup
         from corvane.identity import hash_password
 
+        passwords = {user: secrets.token_urlsafe(12) for user in DEMO_USERS}
         try:
-            setup(
+            created = setup(
                 settings.admin_database_url.get_secret_value(),
                 settings.api_db_password.get_secret_value(),
                 settings.mcp_db_password.get_secret_value(),
-                hash_password(settings.demo_password.get_secret_value()),
+                {user: hash_password(password) for user, password in passwords.items()},
             )
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
-        print("database ready; demo users: sam, riya (support), fern (finance), ada (admin)")
+        print("database ready")
+        # Shown once, on the run that sets them. Later runs keep existing passwords.
+        for user in created:
+            print(f"demo password for {user} ({DEMO_USERS[user]}): {passwords[user]}")
         return 0
 
     import uvicorn

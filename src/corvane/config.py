@@ -25,7 +25,6 @@ class Settings(BaseSettings):
     mcp_url: str = "http://127.0.0.1:8001/mcp"
     api_db_password: SecretStr = SecretStr("")
     mcp_db_password: SecretStr = SecretStr("")
-    demo_password: SecretStr = SecretStr("")
 
     llm_provider: Literal["openai-compatible", "anthropic", "mock"] = "mock"
     llm_model: str = ""

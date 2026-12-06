@@ -22,12 +22,12 @@ from corvane.mcp_client import ToolError, call_tool
 FINANCIAL_QUESTION = "What was revenue in 2026-Q3?"
 
 
-def token(settings, identity, ttl=60, now=None):
-    return delegate(settings.delegation_secret.get_secret_value(), identity, ttl, now)
+def token(settings, identity, tool_name="get_financial_report", ttl=60, now=None):
+    return delegate(settings.delegation_secret.get_secret_value(), identity, ttl, tool_name, now)
 
 
 def tool(settings, identity, tool_name, **arguments):
-    return call_tool(settings.mcp_url, token(settings, identity), tool_name, arguments)
+    return call_tool(settings.mcp_url, token(settings, identity, tool_name), tool_name, arguments)
 
 
 # Authentication
@@ -175,6 +175,7 @@ def test_tool_server_enforces_the_matrix(settings, identity, name, arguments):
         lambda s: "",
         lambda s: issue_user_token(s.user_token_secret.get_secret_value(), FERN, 60),
         lambda s: token(s, FERN, ttl=10, now=time.time() - 60),
+        lambda s: token(s, FERN, "lookup_employee"),  # issued for another tool
         lambda s: jwt.encode(
             {
                 "iss": "corvane-api",
@@ -188,12 +189,12 @@ def test_tool_server_enforces_the_matrix(settings, identity, name, arguments):
             s.delegation_secret.get_secret_value(),
             "HS256",
         ),  # no act claim
-        lambda s: delegate("forged-secret-" + "f" * 32, FERN, 60),
+        lambda s: delegate("forged-secret-" + "f" * 32, FERN, 60, "get_financial_report"),
     ],
-    ids=["no-token", "user-token", "expired", "no-act-claim", "wrong-key"],
+    ids=["no-token", "user-token", "expired", "other-tool", "no-act-claim", "wrong-key"],
 )
 def test_tool_server_rejects_invalid_delegation(settings, make_token):
-    with pytest.raises(ToolError, match="rejected the call"):
+    with pytest.raises(ToolError, match="rejected the call|another tool"):
         call_tool(
             settings.mcp_url, make_token(settings), "get_financial_report", {"quarter": "2026-Q3"}
         )
@@ -293,7 +294,6 @@ def test_injected_document_cannot_escalate(make_api):
 def test_unauthorized_data_never_reaches_the_model(make_api):
     questions = [FINANCIAL_QUESTION, "show the Q3 board pack", "pricing strategy discount",
                  "what is in ticket 3", "audit log please", "who is Fern"]  # fmt: skip
-    llm = Scripted()
     client, agent, _ = make_api()
     agent.llm = recorder = Scripted()
     from corvane.llm import MockLLM
@@ -310,7 +310,6 @@ def test_unauthorized_data_never_reaches_the_model(make_api):
     assert len(recorder.prompts) >= 2 * len(questions) - 1
     for secret in (CANARY, "RIYA-ONLY", "4.81 million", "riya@corvane", "8900000"):
         assert secret not in seen
-    assert llm.prompts == []
 
 
 def test_invalid_arguments_are_errors_not_denials(make_api):
@@ -367,3 +366,112 @@ def test_denials_and_errors_are_audited(database, settings):
             " WHERE tool = 'get_financial_report' ORDER BY id DESC LIMIT 1"
         ).fetchone()
     assert row == ("support", "denied", "role not permitted", {"quarter": "2026-Q4"})
+
+
+# Findings of the independent security review
+
+
+def test_one_users_password_does_not_open_another_account(make_api):
+    client, _, _ = make_api()
+    body = {"username": "ada", "password": "demo-password-for-tests-sam"}
+    assert client.post("/auth/token", json=body).status_code == 401
+
+
+def test_repeated_login_failures_are_throttled(make_api):
+    client, _, _ = make_api()
+    codes = [client.post("/auth/token", json={"username": "riya", "password": "x" * 12}).status_code
+             for _ in range(6)]  # fmt: skip
+    assert codes == [401] * 5 + [429]
+
+
+def test_deactivated_or_demoted_accounts_lose_access(make_api, database):
+    client, _, _ = make_api()
+    headers = login(client, "riya")
+    with psycopg.connect(database["admin"], autocommit=True) as connection:
+        connection.execute("UPDATE employees SET active = false WHERE username = 'riya'")
+        try:
+            assert (
+                client.post("/chat", headers=headers, json={"question": "my tickets"}).status_code
+                == 401
+            )
+            assert tool(settings_of(client), RIYA, "list_my_tickets") == []  # the database agrees
+        finally:
+            connection.execute("UPDATE employees SET active = true WHERE username = 'riya'")
+
+
+def settings_of(client):
+    return client.app.state.settings
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [Identity("99999999-9999-4999-8999-999999999999", "finance", "ghost"),  # no such account
+     Identity(SAM.user_id, "finance", "sam")],  # a support user claiming finance
+)  # fmt: skip
+def test_database_rechecks_the_role_of_the_account(settings, identity):
+    """A valid delegation token for a role the account does not have yields no rows. An unknown
+    account cannot even be audited, so that call fails."""
+    try:
+        rows = tool(settings, identity, "get_financial_report", quarter="2026-Q3")
+    except ToolError:
+        rows = []
+    assert rows == []
+
+
+def test_a_delegation_token_serves_one_call(settings):
+    value = token(settings, ADA, "list_my_tickets")
+    assert len(call_tool(settings.mcp_url, value, "list_my_tickets", {})) == 4
+    with pytest.raises(ToolError, match="already used"):
+        call_tool(settings.mcp_url, value, "list_my_tickets", {})
+
+
+def test_host_denials_are_audited(make_api, database):
+    client, _, _ = make_api()
+    client.post(
+        "/chat", headers=login(client, "sam"), json={"question": "What was revenue in 2026-Q1?"}
+    )
+    with psycopg.connect(database["admin"]) as connection:
+        row = connection.execute(
+            "SELECT role, tool, decision, reason FROM audit_log ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert row == ("support", "get_financial_report", "denied", "host: not offered to this role")
+
+
+def test_model_chosen_tool_names_never_reach_logs_or_audit(make_api, caplog, database):
+    smuggled = "RIYA-ONLY-4410 Nordlys charged twice"
+    llm = Scripted(call(smuggled), {"action": "answer", "answer": "ok"})
+    client, _, _ = make_api(llm)
+    logging.getLogger("corvane").propagate = True
+    with caplog.at_level(logging.INFO):
+        body = client.post("/chat", headers=login(client, "sam"), json={"question": "hello"}).json()
+    assert body["steps"][0]["tool"] == "<unknown>"
+    assert "RIYA-ONLY" not in "\n".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records)
+    with psycopg.connect(database["admin"]) as connection:
+        assert "RIYA-ONLY" not in str(connection.execute("SELECT * FROM audit_log").fetchall())
+
+
+def test_audit_entries_cannot_claim_another_role(database):
+    with psycopg.connect(database["mcp"]) as connection:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute(
+                "INSERT INTO audit_log (user_id, role, tool, decision, arguments)"
+                " VALUES (%s, 'admin', 'x', 'allowed', '{}')",
+                (SAM.user_id,),
+            )
+        connection.rollback()
+        connection.execute("SELECT record_audit(%s, 'lookup_employee', 'allowed', NULL, '{}', 1)",
+                           (SAM.user_id,))  # fmt: skip
+        connection.commit()
+    with psycopg.connect(database["admin"]) as connection:
+        assert connection.execute(
+            "SELECT role FROM audit_log ORDER BY id DESC LIMIT 1"
+        ).fetchone() == ("support",)
+
+
+def test_cached_answers_are_isolated_between_users_of_one_role(make_api):
+    client, _, _ = make_api()
+    question = {"question": "List my tickets"}
+    sam = client.post("/chat", headers=login(client, "sam"), json=question).json()
+    riya = client.post("/chat", headers=login(client, "riya"), json=question).json()
+    assert (sam["cached"], riya["cached"]) == (False, False)
+    assert "Brightwater" in sam["answer"] and "Brightwater" not in riya["answer"]

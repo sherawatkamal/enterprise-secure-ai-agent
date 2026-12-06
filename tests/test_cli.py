@@ -1,7 +1,6 @@
 import pytest
 
 import corvane.cli
-from conftest import PASSWORD
 from corvane.cli import main
 
 
@@ -13,11 +12,10 @@ def test_setup_is_idempotent_and_checks_passwords(database, monkeypatch, capsys)
         admin_database_url=database["admin"],
         api_db_password="api-password-for-tests",
         mcp_db_password="mcp-password-for-tests",
-        demo_password=PASSWORD,
     )
     monkeypatch.setattr(corvane.cli, "Settings", lambda: good)
     assert main(["setup"]) == 0
-    assert "demo users" in capsys.readouterr().out
+    assert "demo password for" not in capsys.readouterr().out  # existing passwords are kept
     weak = good.model_copy(update={"api_db_password": good.api_db_password.__class__("short")})
     monkeypatch.setattr(corvane.cli, "Settings", lambda: weak)
     assert main(["setup"]) == 1
@@ -48,6 +46,6 @@ def test_tool_server_refuses_unexpected_host_headers(settings):
     from conftest import SAM
     from corvane.identity import delegate
 
-    token = delegate(settings.delegation_secret.get_secret_value(), SAM, 60)
+    token = delegate(settings.delegation_secret.get_secret_value(), SAM, 60, "list_my_tickets")
     headers = {"Host": "evil.example", "Authorization": f"Bearer {token}"}
     assert httpx.post(settings.mcp_url, headers=headers, json={}).status_code == 421

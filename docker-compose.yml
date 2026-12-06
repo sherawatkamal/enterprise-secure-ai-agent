@@ -1,42 +1,51 @@
-# Local stack. Secrets come from .env (see .env.example); nothing secret is written here.
+# Local stack. Each service receives only the secrets it needs, from .env (see .env.example).
+# The database is on a back-end network that the UI cannot reach.
 services:
   db:
     image: postgres:17.6-alpine
     environment:
       POSTGRES_PASSWORD: ${CORVANE_DB_ADMIN_PASSWORD:?set it in .env}
       POSTGRES_DB: corvane
-    ports: ["127.0.0.1:5432:5432"]
+    networks: [backend]
     volumes: [corvane-db:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres"]
       interval: 2s
       retries: 30
 
-  setup: # creates the schema, the login roles and the demo accounts once
+  setup: # schema, login roles and demo accounts; demo passwords are printed on the first run only
     build: .
     command: ["corvane", "setup"]
-    env_file: .env
     environment:
       CORVANE_ADMIN_DATABASE_URL: postgresql://postgres:${CORVANE_DB_ADMIN_PASSWORD}@db:5432/corvane
+      CORVANE_API_DB_PASSWORD: ${CORVANE_API_DB_PASSWORD:?set it in .env}
+      CORVANE_MCP_DB_PASSWORD: ${CORVANE_MCP_DB_PASSWORD:?set it in .env}
+    networks: [backend]
     depends_on: {db: {condition: service_healthy}}
 
   mcp:
     build: .
     command: ["corvane", "mcp", "--host", "0.0.0.0"]
-    env_file: .env
     environment:
       CORVANE_MCP_DATABASE_URL: postgresql://corvane_mcp:${CORVANE_MCP_DB_PASSWORD}@db:5432/corvane
+      CORVANE_DELEGATION_SECRET: ${CORVANE_DELEGATION_SECRET:?set it in .env}
       CORVANE_MCP_URL: http://mcp:8001/mcp
+    networks: [backend]
     depends_on: {setup: {condition: service_completed_successfully}}
 
   api:
     build: .
     command: ["corvane", "api", "--host", "0.0.0.0"]
-    env_file: .env
     environment:
       CORVANE_API_DATABASE_URL: postgresql://corvane_api:${CORVANE_API_DB_PASSWORD}@db:5432/corvane
+      CORVANE_USER_TOKEN_SECRET: ${CORVANE_USER_TOKEN_SECRET:?set it in .env}
+      CORVANE_DELEGATION_SECRET: ${CORVANE_DELEGATION_SECRET}
       CORVANE_MCP_URL: http://mcp:8001/mcp
+      CORVANE_LLM_PROVIDER: ${CORVANE_LLM_PROVIDER:-mock}
+      CORVANE_LLM_MODEL: ${CORVANE_LLM_MODEL:-}
+      CORVANE_LLM_API_KEY: ${CORVANE_LLM_API_KEY:-}
       CORVANE_LLM_BASE_URL: ${CORVANE_LLM_BASE_URL_FROM_DOCKER:-http://host.docker.internal:8080/v1}
+    networks: [backend, frontend]
     ports: ["127.0.0.1:8000:8000"]
     depends_on: [mcp]
 
@@ -45,8 +54,13 @@ services:
     command: ["streamlit", "run", "app/streamlit_app.py", "--server.address", "0.0.0.0"]
     environment:
       CORVANE_API_URL: http://api:8000
+    networks: [frontend]
     ports: ["127.0.0.1:8501:8501"]
     depends_on: [api]
+
+networks:
+  backend:
+  frontend:
 
 volumes:
   corvane-db:

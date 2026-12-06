@@ -73,36 +73,71 @@ CREATE VIEW employee_directory WITH (security_barrier) AS
   SELECT id, full_name, department, role FROM employees WHERE active;
 
 GRANT SELECT ON login_accounts TO corvane_api;
-GRANT INSERT ON audit_log TO corvane_mcp;
-GRANT USAGE ON SEQUENCE audit_log_id_seq TO corvane_mcp;
 GRANT SELECT ON employee_directory TO app_support, app_finance, app_admin;
 GRANT SELECT ON documents TO app_support, app_finance, app_admin;
 GRANT SELECT ON tickets TO app_support, app_admin;
 GRANT SELECT ON financial_records TO app_finance, app_admin;
 GRANT SELECT ON audit_log TO app_admin;
 
+-- Only the two login roles may connect, and nobody may create temporary objects.
+DO $$ BEGIN
+  EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO corvane_api, corvane_mcp', current_database());
+END $$;
+
 -- The acting user, set by the gateway for one transaction. Empty means nobody.
-CREATE FUNCTION acting_user() RETURNS uuid LANGUAGE sql STABLE AS
+CREATE FUNCTION acting_user() RETURNS uuid LANGUAGE sql STABLE SET search_path = pg_catalog AS
   $$ SELECT nullif(current_setting('corvane.user_id', true), '')::uuid $$;
+
+-- The acting user's current role, if the account exists and is active. Policies compare it with
+-- the database role in use, so a token for a deleted, deactivated or demoted user reads nothing.
+CREATE FUNCTION acting_role() RETURNS text LANGUAGE sql STABLE SECURITY DEFINER
+  SET search_path = pg_catalog AS
+  $$ SELECT role FROM public.employees WHERE id = public.acting_user() AND active $$;
+REVOKE EXECUTE ON FUNCTION acting_role() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION acting_role() TO app_support, app_finance, app_admin;
+
+-- The only way to write the audit log. The role is looked up, not supplied, so an entry cannot
+-- claim a role its user does not have.
+CREATE FUNCTION record_audit(p_user uuid, p_tool text, p_decision text, p_reason text,
+                             p_arguments jsonb, p_rows integer) RETURNS void
+  LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+  user_role text;
+BEGIN
+  SELECT role INTO user_role FROM public.employees WHERE id = p_user;
+  IF user_role IS NULL THEN
+    RAISE EXCEPTION 'unknown user';
+  END IF;
+  IF p_tool !~ '^([a-z_]{1,40}|<unknown>)$' THEN
+    RAISE EXCEPTION 'invalid tool name';
+  END IF;
+  INSERT INTO public.audit_log (user_id, role, tool, decision, reason, arguments, row_count)
+  VALUES (p_user, user_role, p_tool, p_decision, p_reason, p_arguments, p_rows);
+END $$;
+REVOKE EXECUTE ON FUNCTION record_audit(uuid, text, text, text, jsonb, integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION record_audit(uuid, text, text, text, jsonb, integer)
+  TO corvane_api, corvane_mcp;
 
 ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE documents FORCE ROW LEVEL SECURITY;
+-- substr(current_user, 5) turns app_support into support: the role must match the account.
 CREATE POLICY documents_staff ON documents FOR SELECT TO app_support
-  USING (classification IN ('public', 'internal'));
-CREATE POLICY documents_finance ON documents FOR SELECT TO app_finance, app_admin USING (true);
+  USING (classification IN ('public', 'internal') AND acting_role() = 'support');
+CREATE POLICY documents_finance ON documents FOR SELECT TO app_finance, app_admin
+  USING (acting_role() = substr(current_user, 5));
 
 ALTER TABLE tickets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tickets FORCE ROW LEVEL SECURITY;
 CREATE POLICY tickets_own ON tickets FOR SELECT TO app_support
-  USING (assignee_id = acting_user());
-CREATE POLICY tickets_admin ON tickets FOR SELECT TO app_admin USING (true);
+  USING (assignee_id = acting_user() AND acting_role() = 'support');
+CREATE POLICY tickets_admin ON tickets FOR SELECT TO app_admin USING (acting_role() = 'admin');
 
 ALTER TABLE financial_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE financial_records FORCE ROW LEVEL SECURITY;
 CREATE POLICY financial_staff ON financial_records FOR SELECT TO app_finance, app_admin
-  USING (acting_user() IS NOT NULL);
+  USING (acting_role() = substr(current_user, 5));
 
 ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_log FORCE ROW LEVEL SECURITY;
-CREATE POLICY audit_append ON audit_log FOR INSERT TO corvane_mcp WITH CHECK (true);
-CREATE POLICY audit_admin ON audit_log FOR SELECT TO app_admin USING (true);
+CREATE POLICY audit_admin ON audit_log FOR SELECT TO app_admin USING (acting_role() = 'admin');

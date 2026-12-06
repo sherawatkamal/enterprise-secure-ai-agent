@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -81,6 +82,7 @@ class Result(BaseModel):
 
 
 ToolCaller = Callable[[str, str, str, dict[str, Any]], Any]
+Auditor = Callable[[Identity, str, str, str | None, dict[str, Any], int | None], None]
 
 
 def parse_decision(text: str) -> Decision:
@@ -92,9 +94,11 @@ def parse_decision(text: str) -> Decision:
 
 
 class Agent:
-    def __init__(self, llm: LLM, settings: Settings, call_tool: ToolCaller) -> None:
-        self.llm, self.settings, self.call_tool = llm, settings, call_tool
-        self.cache: dict[tuple[str, str, str], tuple[float, Result]] = {}
+    def __init__(self, llm: LLM, settings: Settings, call_tool: ToolCaller,
+                 audit: Auditor | None = None, cache_size: int = 1000) -> None:  # fmt: skip
+        self.llm, self.settings, self.call_tool, self.audit = llm, settings, call_tool, audit
+        self.cache: OrderedDict[tuple[str, str, str], tuple[float, Result]] = OrderedDict()
+        self.cache_size = cache_size
 
     def ask(self, identity: Identity, question: str) -> Result:
         # Answers depend on who asks, so the cache key includes the user and the role.
@@ -105,6 +109,8 @@ class Agent:
         result = self._run(identity, question)
         if result.error is None:
             self.cache[key] = (time.time(), result)
+            while len(self.cache) > self.cache_size:
+                self.cache.popitem(last=False)
         return result
 
     def _run(self, identity: Identity, question: str) -> Result:
@@ -159,15 +165,21 @@ class Agent:
     def _act(
         self, identity: Identity, allowed: list[str], decision: Decision, state: State
     ) -> dict[str, Any]:
-        tool, arguments = decision.tool or "", decision.arguments
+        # A tool name comes from the model, so it may carry text from a tool result. Only known
+        # names are kept in traces, logs and the audit log.
+        tool = decision.tool if decision.tool in TOOLS else "<unknown>"
+        arguments = decision.arguments
         started = time.perf_counter()
         if tool not in allowed:
             step = Step(tool=tool, arguments=arguments, outcome="denied", layer="host",
                         detail="not permitted for this role", duration_s=0.0)  # fmt: skip
-            entry = f'<tool_denied tool="{html.escape(tool)}">not permitted</tool_denied>'
+            entry = f'<tool_denied tool="{tool}">not permitted</tool_denied>'
+            if self.audit:
+                self.audit(identity, tool, "denied", "host: not offered to this role", arguments,
+                           None)  # fmt: skip
         else:
             token = delegate(self.settings.delegation_secret.get_secret_value(), identity,
-                             self.settings.delegation_ttl_s)  # fmt: skip
+                             self.settings.delegation_ttl_s, tool)  # fmt: skip
             try:
                 rows = self.call_tool(self.settings.mcp_url, token, tool, arguments)
             except ToolError as exc:

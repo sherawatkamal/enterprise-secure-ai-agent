@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+import threading
+import time
 from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -32,23 +33,15 @@ class DelegationVerifier:
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
-            identity = verify_delegation(self.secret, token)
+            identity, claims = verify_delegation(self.secret, token)
         except AuthError:
             return None
         return AccessToken(
             token=token, client_id="corvane-api", scopes=["tools"], subject=identity.user_id,
-            claims={"role": identity.role, "name": identity.username},
+            expires_at=int(claims["exp"]),  # type: ignore[call-overload]
+            claims={"role": identity.role, "name": identity.username, "tool": claims["tool"],
+                    "jti": claims["jti"]},
         )  # fmt: skip
-
-
-def redact(arguments: dict[str, Any]) -> dict[str, Any]:
-    """Audit entries keep the shape of a call, not free text a user may have typed into it."""
-    return {
-        k: v
-        if isinstance(v, int) or re.fullmatch(r"\d{4}-Q[1-4]", str(v))
-        else f"<{len(str(v))} chars>"
-        for k, v in arguments.items()
-    }
 
 
 def build_server(settings: Settings, gateway: Gateway, url: str) -> MCPServer[Any]:
@@ -63,23 +56,37 @@ def build_server(settings: Settings, gateway: Gateway, url: str) -> MCPServer[An
         ),
     )
     limit = settings.max_result_rows
+    used: dict[str, float] = {}
+    lock = threading.Lock()
 
     def run(tool: str, arguments: dict[str, Any], query: str, params: tuple[Any, ...]) -> list[Any]:
         token = get_access_token()
         if token is None or token.subject is None or token.claims is None:
             raise ToolDenied("no verified identity")
         identity = Identity(token.subject, token.claims["role"], token.claims.get("name", ""))
+        if token.claims.get("tool") != tool:
+            gateway.audit(
+                identity, tool, "denied", "token issued for another tool", arguments, None
+            )
+            raise ToolDenied("token was issued for another tool")
+        with lock:  # a delegation token serves exactly one call
+            now = time.time()
+            for jti in [j for j, expiry in used.items() if expiry < now]:
+                del used[jti]
+            if token.claims["jti"] in used:
+                raise ToolDenied("token already used")
+            used[token.claims["jti"]] = float(token.expires_at or now + 600)
         if not allowed(identity.role, tool):
-            gateway.audit(identity, tool, "denied", "role not permitted", redact(arguments), None)
+            gateway.audit(identity, tool, "denied", "role not permitted", arguments, None)
             raise ToolDenied(f"role {identity.role!r} may not use {tool}")
         try:
             with gateway.as_user(identity) as cursor:
                 rows = cursor.execute(query, params).fetchall()
         except Exception as exc:
-            gateway.audit(identity, tool, "error", type(exc).__name__, redact(arguments), None)
+            gateway.audit(identity, tool, "error", type(exc).__name__, arguments, None)
             logger.warning("tool failed", extra={"tool": tool, "error": type(exc).__name__})
             raise ToolDenied(f"{tool} failed") from None
-        gateway.audit(identity, tool, "allowed", None, redact(arguments), len(rows))
+        gateway.audit(identity, tool, "allowed", None, arguments, len(rows))
         return list(json.loads(json.dumps(rows, default=str)))
 
     @server.tool()

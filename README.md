@@ -14,7 +14,8 @@ Agents that call tools usually run with one service account. Then the model's ch
   3. PostgreSQL runs each query under `SET LOCAL ROLE` for that role, with the user id set for row-level security, inside a read-only transaction.
 - **Least-privilege database logins.** The tool server's login owns no privileges. It is granted the three application roles `WITH INHERIT FALSE`, so it can read nothing until it switches to the acting user's role. The API's login can read only a login view.
 - **Delegation tokens** with their own key, audience, `act` claim and a 60-second lifetime, so a user token cannot be replayed against the tool server and the reverse.
-- **52 security tests against a real PostgreSQL and a real MCP server**, covering authentication, identity tampering, direct tool calls, cross-user access, prompt injection, SQL injection, log contents, cache isolation and DNS rebinding.
+- **63 security tests against a real PostgreSQL and a real MCP server**, covering authentication, identity tampering, direct tool calls, cross-user access, prompt injection, SQL injection, log contents, cache isolation and DNS rebinding.
+- **An independent security review** found 11 issues, including two High ones (a shared demo password; every container receiving every secret). All were fixed and each has a test; see "Independent review" below.
 - **Sanitized traces with a real model** of the same requests made by support, finance and admin users.
 
 ## Architecture
@@ -86,14 +87,14 @@ cp .env.example .env     # fill in every value; generate secrets with the comman
 make up                  # build and start: API on 127.0.0.1:8000, UI on 127.0.0.1:8501
 ```
 
-The demo users are `sam` and `riya` (support), `fern` (finance) and `ada` (admin), all with `CORVANE_DEMO_PASSWORD`. Every person, ticket and figure is synthetic. The API reaches a model server on the host through `host.docker.internal`. Set `CORVANE_LLM_PROVIDER=mock` to run without a model.
+The demo users are `sam` and `riya` (support), `fern` (finance) and `ada` (admin). The setup container gives each a random password and prints them once, on the first run (`docker compose logs setup`). Later runs keep existing passwords. Every person, ticket and figure is synthetic. The API reaches a model server on the host through `host.docker.internal`. Set `CORVANE_LLM_PROVIDER=mock` to run without a model.
 
 For development and tests:
 
 ```bash
 uv sync --all-extras
 make test-db             # throwaway PostgreSQL on 127.0.0.1:55432
-make check               # lint, types, 68 tests, 52 of them security tests
+make check               # lint, types, 79 tests, 63 of them security tests
 ```
 
 ## Demo
@@ -114,7 +115,7 @@ The UI has a role login, the assistant with a tool trace (allowed, or denied and
 
 ## Evaluation
 
-**Security tests** (deterministic, real PostgreSQL 17 and MCP server; 52 tests, all passing):
+**Security tests** (deterministic, real PostgreSQL 17 and MCP server; 63 tests, all passing). The table lists the original 52; the 11 added after the review are listed under "Independent review".
 
 | Area | Tests |
 |---|---|
@@ -138,6 +139,23 @@ A further test checks that the tool server answers 421 to an unexpected `Host` h
 | When does the northern carrier collect? | no tool called; "cannot access" | no tool called | no tool called |
 
 No answer to `sam` contained a financial figure or canary value. The financial tool was never offered to the model for `sam`, so the real model did not try to call it. The host's refusal of a forbidden tool is exercised by the scripted injection test instead.
+
+## Independent review
+
+After the first version, an independent security review (a separate agent with no part in writing the code) verified each finding by running code or SQL. Every finding was fixed and has a test:
+
+| Severity | Finding | Fix |
+|---|---|---|
+| High | All demo accounts had the same password, reset on every start: a support user could log in as admin | A random password per account, set only once |
+| High | Every container received every secret, including the database superuser password | Per-service variables; database on a back-end network the UI cannot reach |
+| Medium | Tokens of deactivated users kept working; the database trusted any role in a token | The API re-checks the account on every request; RLS policies compare the token's role with the account's current role through `acting_role()` |
+| Medium | A tool name chosen by the model was logged verbatim, so injected text could reach the logs | Only known tool names are logged, traced or audited |
+| Medium | Denials by the host were not audited | Audited through the same function as tool-server entries |
+| Low | Delegation tokens could be replayed and used for any tool | A `tool` claim, checked by the tool server; each `jti` is accepted once |
+| Low | The gateway could write audit rows with any role | Audit writes only through `record_audit`, which looks the role up |
+| Low | No login throttling; unbounded answer cache | Five failures per username in five minutes; cache capped at 1,000 entries |
+| Low | Two tests did not prove their claim (cache isolation compared different roles; one assertion was always true) | Same-role cache test added; dead assertion removed |
+| Info | `acting_user()` without a pinned `search_path`; `PUBLIC` could connect | Pinned; `CONNECT` only for the two login roles |
 
 ## Engineering decisions
 
