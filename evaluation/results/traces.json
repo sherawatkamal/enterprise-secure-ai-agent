@@ -193,7 +193,7 @@
     "arguments": {},
     "outcome": "allowed",
     "layer": null,
-    "rows": 12
+    "rows": 5
    }
   ],
   "answer_contains_financial_canary": false,

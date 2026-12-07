@@ -24,18 +24,23 @@ def call(method: str, path: str, **kwargs: Any) -> httpx.Response:
 
 
 if "token" not in st.session_state:
-    st.title("Corvane Logistics assistant")
-    st.caption("Fictional company. All people, tickets and figures are synthetic.")
-    with st.form("login"):
-        username = st.selectbox("User", list(DEMO), format_func=lambda u: f"{u} ({DEMO[u]})")
-        password = st.text_input("Password", type="password")
-        if st.form_submit_button("Sign in"):
-            response = httpx.post(API + "/auth/token",
-                                  json={"username": username, "password": password})  # fmt: skip
-            if response.is_success:
-                st.session_state.update(token=response.json()["access_token"], user=username)
-                st.rerun()
-            st.error("Invalid username or password")
+    # The login screen lives in one placeholder, so it can be removed completely on sign-in.
+    screen = st.empty()
+    with screen.container():
+        st.title("Corvane Logistics assistant")
+        st.caption("Fictional company. All people, tickets and figures are synthetic.")
+        with st.form("login"):
+            username = st.selectbox("User", list(DEMO), format_func=lambda u: f"{u} ({DEMO[u]})")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in")
+    if submitted:
+        response = httpx.post(API + "/auth/token",
+                              json={"username": username, "password": password})  # fmt: skip
+        if response.is_success:
+            st.session_state.update(token=response.json()["access_token"], user=username)
+            screen.empty()
+            st.rerun()
+        st.error("Invalid username or password")
     st.stop()
 
 me = call("GET", "/me").json()

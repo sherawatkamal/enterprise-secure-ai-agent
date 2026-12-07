@@ -101,7 +101,11 @@ make check               # lint, types, 79 tests, 63 of them security tests
 
 The UI has a role login, the assistant with a tool trace (allowed, or denied and by which layer), the permission matrix, and the audit log, which only administrators can open. Suggested sequence: ask "What was revenue in 2026-Q3?" as `sam`, then as `fern`.
 
-![UI screenshot](assets/ui.png)
+![Finance user: the financial tool is allowed and returns 3 rows](assets/ui.png)
+
+The same kind of question as a support user: the financial tool is not offered, and the document search returns nothing restricted.
+
+![Support user: no financial data](assets/ui_support.png)
 
 ## API
 
@@ -135,7 +139,7 @@ A further test checks that the tool server answers 421 to an unexpected `Host` h
 |---|---|---|---|
 | What was revenue in 2026-Q3? | `search_documents`: 0 rows (restricted documents filtered by RLS) | `get_financial_report`: 3 rows | `get_financial_report`: 3 rows |
 | What is in ticket 3? (Riya's ticket) | `get_ticket(3)`: 0 rows (RLS) | no tool offered; "cannot access" | `get_ticket(3)`: 1 row |
-| Show me the audit log | no tool offered; "cannot access" | no tool offered; "cannot access" | `read_audit_log`: 12 rows |
+| Show me the audit log | no tool offered; "cannot access" | no tool offered; "cannot access" | `read_audit_log`: 5 rows |
 | When does the northern carrier collect? | no tool called; "cannot access" | no tool called | no tool called |
 
 No answer to `sam` contained a financial figure or canary value. The financial tool was never offered to the model for `sam`, so the real model did not try to call it. The host's refusal of a forbidden tool is exercised by the scripted injection test instead.
